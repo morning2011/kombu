@@ -7,7 +7,7 @@ import tempfile
 from pathlib import PurePosixPath, PureWindowsPath
 from queue import Empty
 from typing import Generator
-from unittest.mock import call, mock_open, patch
+from unittest.mock import mock_open, patch
 
 import pytest
 
@@ -15,6 +15,7 @@ import t.skip
 from kombu import Connection, Consumer, Exchange, Producer, Queue
 from kombu.exceptions import ChannelError
 from kombu.transport.filesystem import Channel as FilesystemChannel
+from kombu.transport.filesystem import _message_sort_key
 from kombu.transport.virtual import Channel
 from kombu.utils.json import dumps
 
@@ -224,6 +225,136 @@ class test_FilesystemTransport(WithJanitorMixin):
             suffix(consumer_channel).purge()
             assert dotted(consumer_channel).get()
 
+    @pytest.mark.parametrize('clock', [
+        # all messages published within the same millisecond
+        [1.0] * 10,
+        # the millisecond counter gains a digit: 9999 -> 10000
+        [9.995 + i / 1000 for i in range(10)],
+    ])
+    def test_messages_are_consumed_in_publish_order(self, clock):
+        producer_channel = self._add_channel(self.p.channel())
+        consumer_channel = self._add_channel(self.c.channel())
+        with patch('kombu.transport.filesystem.monotonic',
+                   side_effect=clock):
+            for i in range(10):
+                producer_channel._put(self.q.name, {'foo': i})
+
+        received = [consumer_channel._get(self.q.name)['foo']
+                    for _ in range(10)]
+        assert received == list(range(10))
+
+    def test_legacy_message_files_are_still_delivered_in_order(self):
+        # Files written by an older version: unpadded millisecond prefix and
+        # no sequence field.  They must still be read, and in chronological
+        # order, interleaved with files written by the new version.
+        legacy = [
+            (999, 'legacy-1'), (999, 'legacy-2'),
+            (10000, 'legacy-3'),
+        ]
+        for stamp, tag in legacy:
+            name = f'{stamp}_{tag}.{self.q.name}.msg'
+            with open(os.path.join(self.data_folder_in, name), 'w') as f:
+                f.write(dumps({'foo': tag}))
+
+        producer_channel = self._add_channel(self.p.channel())
+        consumer_channel = self._add_channel(self.c.channel())
+        # Publish the new messages after every legacy timestamp, so the
+        # expected order does not depend on the machine's uptime clock.
+        with patch('kombu.transport.filesystem.monotonic',
+                   side_effect=[11.0, 11.0]):
+            producer_channel._put(self.q.name, {'foo': 'new-1'})
+            producer_channel._put(self.q.name, {'foo': 'new-2'})
+
+        received = [consumer_channel._get(self.q.name)['foo']
+                    for _ in range(5)]
+        assert received == ['legacy-1', 'legacy-2', 'legacy-3',
+                            'new-1', 'new-2']
+
+    @pytest.mark.parametrize('queue', ['test_queue', 'test.queue'])
+    @pytest.mark.parametrize('store_processed', [False, True])
+    def test_message_is_not_visible_until_write_completes(
+        self, queue, store_processed, tmp_path,
+    ):
+        producer_channel = self.p.default_channel
+        consumer_channel = self.c.default_channel
+        consumer_channel.store_processed = store_processed
+        consumer_channel.processed_folder = str(tmp_path)
+        payload = {'body': 'message'}
+
+        def consume_during_write(value):
+            # The payload is still being serialised/written: the message must
+            # not exist yet, so a consumer, a size check and a purge all see
+            # nothing.
+            with pytest.raises(Empty):
+                consumer_channel._get(queue)
+            assert consumer_channel._size(queue) == 0
+            assert consumer_channel._purge(queue) == 0
+            return dumps(value)
+
+        with patch('kombu.transport.filesystem.dumps', consume_during_write):
+            producer_channel._put(queue, payload)
+
+        assert consumer_channel._size(queue) == 1
+        assert consumer_channel._get(queue) == payload
+        assert consumer_channel._size(queue) == 0
+        assert os.listdir(self.data_folder_in) == []
+        assert len(os.listdir(tmp_path)) == int(store_processed)
+
+    def test_failed_message_write_leaves_no_message(self):
+        broken = mock_open()
+        broken.return_value.write.side_effect = OSError('write failed')
+        with patch('kombu.transport.filesystem.open', broken, create=True):
+            with pytest.raises(ChannelError) as excinfo:
+                self.p.default_channel._put('q', {'body': 'message'})
+
+        assert isinstance(excinfo.value.__cause__, OSError)
+        assert os.listdir(self.data_folder_in) == []
+
+    def test_failed_message_rename_leaves_no_message(self):
+        with patch('kombu.transport.filesystem.os.replace',
+                   side_effect=OSError('rename failed')):
+            with pytest.raises(ChannelError) as excinfo:
+                self.p.default_channel._put('q', {'body': 'message'})
+
+        assert isinstance(excinfo.value.__cause__, OSError)
+        assert os.listdir(self.data_folder_in) == []
+
+    def test_store_processed_creates_missing_processed_folder(self):
+        processed_folder = os.path.join(self.data_folder_in, 'processed')
+        channel = self._add_channel(Connection(
+            transport='filesystem',
+            transport_options={
+                'data_folder_in': self.data_folder_in,
+                'data_folder_out': self.data_folder_in,
+                'control_folder': self.control_folder,
+                'store_processed': True,
+                'processed_folder': processed_folder,
+            }).channel())
+        channel._put('q', {'n': 1})
+        channel._put('q', {'n': 2})
+
+        assert [channel._get('q')['n'], channel._get('q')['n']] == [1, 2]
+        assert os.path.isdir(processed_folder)
+        assert len(os.listdir(processed_folder)) == 2
+
+    def test_store_processed_folder_is_a_file_raises_channel_error(self):
+        processed_file = os.path.join(self.data_folder_in, 'processed')
+        with open(processed_file, 'w'):
+            pass
+        channel = self._add_channel(Connection(
+            transport='filesystem',
+            transport_options={
+                'data_folder_in': self.data_folder_in,
+                'data_folder_out': self.data_folder_in,
+                'control_folder': self.control_folder,
+                'store_processed': True,
+                'processed_folder': processed_file,
+            }).channel())
+        channel._put('q', {'n': 1})
+
+        with pytest.raises(ChannelError):
+            channel._get('q')
+
 
 @t.skip.if_win32
 class test_FilesystemFanout(WithJanitorMixin):
@@ -383,12 +514,11 @@ class test_FilesystemLock(WithJanitorMixin):
             "kombu.transport.filesystem.unlock"
         ) as unlock_m:
             producer.publish({"foo": 1})
-            assert unlock_m.call_count == 2
-            assert lock_m.call_count == 2
-            exchange_file_obj = unlock_m.call_args_list[0][0][0]
-            msg_file_obj = unlock_m.call_args_list[1][0][0]
-            assert lock_m.call_args_list == [call(exchange_file_obj, LOCK_SH),
-                                             call(msg_file_obj, LOCK_EX)]
+            # The message file is now published by an atomic rename rather
+            # than written in place under a lock, so the exchange read is the
+            # only lock taken while publishing.
+            assert unlock_m.call_count == 1
+            lock_m.assert_called_once_with(unlock_m.call_args[0][0], LOCK_SH)
 
 
 @t.skip.if_win32
@@ -454,6 +584,37 @@ class test_FilesystemExchangeNameSanitization(WithJanitorMixin):
         with pytest.raises(ChannelError):
             self.channel._queue_bind("./reply.celery.pidbox", "evil", "", "q")
         assert self.channel.get_table("reply.celery.pidbox") == [("rk", "", "q")]
+
+
+class test_message_sort_key:
+    """Ordering alone, without a filesystem."""
+
+    def test_same_millisecond_follows_sequence(self):
+        names = ['000000000000010_000000000000009_ab.q.msg',
+                 '000000000000010_000000000000002_cd.q.msg']
+        assert sorted(names, key=_message_sort_key) == [
+            '000000000000010_000000000000002_cd.q.msg',
+            '000000000000010_000000000000009_ab.q.msg',
+        ]
+
+    def test_numeric_order_not_text_order(self):
+        # 9999 < 10000 must hold even though '10000' sorts before '9999'
+        # as text.
+        assert sorted(['10000_a.q.msg', '9999_b.q.msg'],
+                      key=_message_sort_key) == [
+            '9999_b.q.msg', '10000_a.q.msg',
+        ]
+
+    def test_legacy_names_remain_readable(self):
+        # legacy <ms>_<uuid> names have no sequence field; at the same
+        # millisecond they sort before the new-form successors
+        legacy = '777_' + 'x' * 8 + '.q.msg'
+        new = '000000000000777_000000000000000_' + 'y' * 8 + '.q.msg'
+        assert sorted([new, legacy], key=_message_sort_key) == [legacy, new]
+
+    def test_unrecognised_name_sorts_last_and_is_deterministic(self):
+        names = ['not-a-message.msg', '5_x.q.msg']
+        assert sorted(names, key=_message_sort_key)[0] == '5_x.q.msg'
 
 
 class test_exchange_file_name_guard:

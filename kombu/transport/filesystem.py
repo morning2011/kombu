@@ -85,8 +85,13 @@ Transport Options
   queue.
 * ``store_processed`` - if set to True, all processed messages are backed up to
   ``processed_folder``.
-* ``processed_folder`` - directory where are backed up processed files.
+* ``processed_folder`` - directory where are backed up processed files, it is
+  created if missing.
 * ``control_folder`` - directory where are exchange-queue table stored.
+
+Messages are written to ``data_folder_out`` and published atomically: the
+final name only appears once the payload has been completely written, so
+a consumer never receives a partially written message.
 """
 
 from __future__ import annotations
@@ -97,6 +102,7 @@ import shutil
 import tempfile
 import uuid
 from collections import namedtuple
+from itertools import count
 from pathlib import Path
 from queue import Empty
 from time import monotonic
@@ -151,6 +157,41 @@ elif os.name == 'posix':
 else:
     raise RuntimeError(
         'Filesystem plugin only defined for NT and POSIX platforms')
+
+
+#: Breaks ties between messages published by the same process in the same
+#: millisecond, so they are delivered in publish order.
+_PUT_SEQUENCE = count()
+
+
+def _message_sort_key(filename):
+    """Return a chronological sort key for a message filename.
+
+    Message files are named ``<ms>_<sequence>_<uuid>.<queue>.msg``.  Files
+    written by older versions have no sequence field and, before the ordering
+    fix, no zero padding on ``<ms>``.  Parsing the numeric prefix (instead of
+    comparing the names as text) keeps legacy and new files in chronological
+    order: text sorting both reverses files whose millisecond counter gained a
+    digit and puts the zero-padded new names ahead of the legacy ones.  At the
+    same millisecond a legacy file (two fields) was written before the upgrade
+    and therefore before any two-field-successor file.
+    """
+    fields = filename.partition('.')[0].split('_')
+    try:
+        timestamp = int(fields[0])
+    except (IndexError, ValueError):
+        # not a message filename we recognise; sort it last, deterministically
+        return (float('inf'), 0, 0, filename)
+    if len(fields) == 2:
+        # legacy name: <ms>_<uuid>
+        return (timestamp, 0, 0, filename)
+    sequence = 0
+    if len(fields) > 2:
+        try:
+            sequence = int(fields[1])
+        except ValueError:
+            pass
+    return (timestamp, 1, sequence, filename)
 
 
 exchange_queue_t = namedtuple("exchange_queue_t",
@@ -261,28 +302,35 @@ class Channel(virtual.Channel):
 
     def _put(self, queue, payload, **kwargs):
         """Put `message` onto `queue`."""
-        filename = '{}_{}.{}.msg'.format(int(round(monotonic() * 1000)),
-                                         uuid.uuid4(), queue)
+        # ``_get`` compares these names chronologically, but pad both numeric
+        # fields so that a plain text sort would agree as well.  The sequence
+        # number keeps messages published in the same millisecond, by this
+        # process, in publish order.
+        filename = '{:015d}_{:015d}_{}.{}.msg'.format(
+            int(round(monotonic() * 1000)), next(_PUT_SEQUENCE),
+            uuid.uuid4(), queue)
         filename = os.path.join(self.data_folder_out, filename)
 
-        f = None
         try:
-            f = open(filename, 'wb', buffering=0)
-            lock(f, LOCK_EX)
-            f.write(str_to_bytes(dumps(payload)))
+            # Publish by rename: the final name is not visible until the
+            # payload is completely written, so a consumer (which does not
+            # take the producer's lock) can never move and read a partial
+            # message.  A failed write or rename leaves only the temporary
+            # copy, which the context manager removes.
+            with tempfile.TemporaryDirectory(dir=self.data_folder_out) as tmp:
+                temporary = os.path.join(tmp, os.path.basename(filename))
+                with open(temporary, 'wb', buffering=0) as f:
+                    f.write(str_to_bytes(dumps(payload)))
+                os.replace(temporary, filename)
         except OSError as exc:
             raise ChannelError(
                 f'Cannot add file {filename!r} to directory') from exc
-        finally:
-            if f is not None:
-                unlock(f)
-                f.close()
 
     def _get(self, queue):
         """Get next message from `queue`."""
         queue_find = f'{queue}.msg'
         folder = os.listdir(self.data_folder_in)
-        folder = sorted(folder)
+        folder = sorted(folder, key=_message_sort_key)
         while len(folder) > 0:
             filename = folder.pop(0)
 
@@ -292,6 +340,12 @@ class Channel(virtual.Channel):
 
             if self.store_processed:
                 processed_folder = self.processed_folder
+                try:
+                    os.makedirs(processed_folder, exist_ok=True)
+                except OSError as exc:
+                    raise ChannelError(
+                        f'Cannot create processed folder '
+                        f'{processed_folder!r}') from exc
             else:
                 processed_folder = tempfile.gettempdir()
 
