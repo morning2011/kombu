@@ -425,7 +425,22 @@ class AbstractChannel:
 
     def _get_and_deliver(self, queue, callback):
         message = self._get(queue)
+        self._set_message_queue(message, queue)
         callback(message, queue)
+
+    def _set_message_queue(self, message, queue):
+        """Record the queue a message was consumed from.
+
+        Requeueing (reject/recover/channel close) must redeliver the message
+        to this queue only, instead of routing it through the exchange again,
+        which would fan an extra copy out to every matching binding.
+        """
+        try:
+            message['properties']['delivery_info']['queue'] = queue
+        except (TypeError, KeyError):
+            # Transports using non-mapping payloads keep overriding
+            # ``_restore`` and never consult this information.
+            pass
 
 
 class Channel(AbstractChannel, base.StdChannel):
@@ -643,6 +658,7 @@ class Channel(AbstractChannel, base.StdChannel):
         self._active_queues.append(queue)
 
         def _callback(raw_message):
+            self._set_message_queue(raw_message, queue)
             message = self.Message(raw_message, channel=self)
             if not no_ack:
                 self.qos.append(message, message.delivery_tag)
@@ -668,7 +684,9 @@ class Channel(AbstractChannel, base.StdChannel):
     def basic_get(self, queue, no_ack=False, **kwargs):
         """Get message by direct access (synchronous)."""
         try:
-            message = self.Message(self._get(queue), channel=self)
+            raw_message = self._get(queue)
+            self._set_message_queue(raw_message, queue)
+            message = self.Message(raw_message, channel=self)
             if not no_ack:
                 self.qos.append(message, message.delivery_tag)
             return message
@@ -744,13 +762,25 @@ class Channel(AbstractChannel, base.StdChannel):
         return R
 
     def _restore(self, message):
-        """Redeliver message to its original destination."""
+        """Redeliver message to its original destination.
+
+        The message goes back onto the queue it was originally consumed
+        from, so a requeue requested by one consumer never fans an extra
+        copy out to other queues bound to the same exchange.  Messages
+        without a recorded queue (e.g. produced by an older transport) fall
+        back to routing through the original exchange and routing key.
+        """
         delivery_info = message.delivery_info
         message = message.serializable()
         message['redelivered'] = True
-        for queue in self._lookup(
-            delivery_info['exchange'],
-                delivery_info['routing_key']):
+        queue = delivery_info.get('queue')
+        if queue is not None:
+            queues = [queue]
+        else:
+            queues = self._lookup(
+                delivery_info['exchange'],
+                delivery_info['routing_key'])
+        for queue in queues:
             self._put(queue, message)
 
     def _restore_at_beginning(self, message):
@@ -1022,13 +1052,15 @@ class Transport(base.Transport):
             callback = self._callbacks[queue]
         except KeyError:
             logger.warning(W_NO_CONSUMERS, queue)
-            self._reject_inbound_message(message)
+            self._reject_inbound_message(message, queue)
         else:
             callback(message)
 
-    def _reject_inbound_message(self, raw_message):
+    def _reject_inbound_message(self, raw_message, queue=None):
         for channel in self.channels:
             if channel:
+                if queue is not None:
+                    channel._set_message_queue(raw_message, queue)
                 message = channel.Message(raw_message, channel=channel)
                 channel.qos.append(message, message.delivery_tag)
                 channel.basic_reject(message.delivery_tag, requeue=True)

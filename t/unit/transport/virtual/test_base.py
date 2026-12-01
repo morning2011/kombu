@@ -407,15 +407,112 @@ class test_Channel:
         assert r2.body == b'nthex quick brown fox...'
         assert r2.delivery_info['exchange'] == n
         assert r2.delivery_info['routing_key'] == n
+        # The message was consumed from queue n + '2', so its delivery
+        # info records that queue as the message's original owner.
+        assert r2.delivery_info['queue'] == n + '2'
         with pytest.raises(virtual.Empty):
             c.drain_events()
         c.basic_cancel(consumer_tag)
 
         c._restore(r2)
-        r3 = c.message_to_python(c.basic_get(n))
+        # Restore must redeliver to the queue the message was consumed
+        # from only -- never fan an extra copy out to the other binding.
+        assert c.basic_get(n) is None
+        r3 = c.message_to_python(c.basic_get(n + '2'))
         assert r3
         assert r3.body == b'nthex quick brown fox...'
-        assert c.basic_get(n) is None
+        assert r3._raw['redelivered'] is True
+        assert c.basic_get(n + '2') is None
+
+    def test_restore_redelivers_to_original_queue_only(self,
+                                                       n='test_restore_owner'):
+        # Two queues subscribed to the same exchange/routing key: a
+        # requeue from one queue must never create an extra copy in the
+        # other queue.
+        c = memory_client().channel()
+        c.exchange_declare(n)
+        for queue in (n + '.a', n + '.b'):
+            c.queue_declare(queue)
+            c.queue_bind(queue, n, 'rk')
+
+        c.basic_publish(c.prepare_message('one'), n, 'rk')
+        assert c._size(n + '.a') == 1
+        assert c._size(n + '.b') == 1
+
+        message = c.message_to_python(c.basic_get(n + '.a'))
+        assert message.delivery_info['queue'] == n + '.a'
+        assert c._size(n + '.a') == 0
+
+        c.basic_reject(message.delivery_tag, requeue=True)
+
+        assert c._size(n + '.a') == 1
+        assert c._size(n + '.b') == 1
+        redelivered = c.message_to_python(c.basic_get(n + '.a'))
+        assert redelivered._raw['redelivered'] is True
+
+    def test_restore_on_channel_close_keeps_queue_ownership(
+            self, n='test_restore_close_owner'):
+        # Unacked messages restored when the channel closes must also go
+        # back to their original queue only.
+        c = memory_client().channel()
+        c.do_restore = True
+        c.exchange_declare(n)
+        for queue in (n + '.a', n + '.b'):
+            c.queue_declare(queue)
+            c.queue_bind(queue, n, 'rk')
+
+        c.basic_publish(c.prepare_message('one'), n, 'rk')
+        message = c.message_to_python(c.basic_get(n + '.a'))
+        c.qos.append(message, message.delivery_tag)
+
+        assert c.qos.restore_unacked() == []
+        assert c._size(n + '.a') == 1
+        assert c._size(n + '.b') == 1
+
+    def test_restore_falls_back_to_exchange_routing_without_queue(
+            self, n='test_restore_fallback'):
+        # Legacy payloads (or transports) that never recorded the source
+        # queue keep the historical routing-based behaviour.
+        c = memory_client().channel()
+        c.exchange_declare(n)
+        for queue in (n + '.a', n + '.b'):
+            c.queue_declare(queue)
+            c.queue_bind(queue, n, 'rk')
+
+        c.basic_publish(c.prepare_message('one'), n, 'rk')
+        message = c.message_to_python(c.basic_get(n + '.a'))
+        message.delivery_info.pop('queue', None)
+
+        c._restore(message)
+        assert c._size(n + '.a') == 1
+        assert c._size(n + '.b') == 2
+
+    def test_restore_failure_is_reported_not_swallowed(
+            self, n='test_restore_failure'):
+        c = memory_client().channel()
+        c.exchange_declare(n)
+        c.queue_declare(n)
+        c.queue_bind(n, n, n)
+        c.basic_publish(c.prepare_message('one'), n, n)
+        message = c.message_to_python(c.basic_get(n))
+        c.qos.append(message, message.delivery_tag)
+
+        boom = RuntimeError('broker gone')
+        c._put = Mock(side_effect=boom)
+
+        errors = c.qos.restore_unacked()
+        assert len(errors) == 1
+        exc, failed_message = errors[0]
+        assert exc is boom
+        assert failed_message is message
+        # The failed message must not remain counted as in-flight work.
+        assert not c.qos._delivered
+
+    def test_set_message_queue_records_ownership_on_raw_payload(self):
+        c = self.channel
+        payload = c.prepare_message('one')
+        c._set_message_queue(payload, 'queue.x')
+        assert payload['properties']['delivery_info']['queue'] == 'queue.x'
 
     def test_basic_ack(self):
 
@@ -709,6 +806,41 @@ class test_Transport:
         channel.basic_reject.assert_called_with(
             channel.Message().delivery_tag, requeue=True,
         )
+
+    def test__reject_inbound_message_stamps_queue_ownership(self):
+        channel = Mock(name='channel')
+        self.transport.channels = [channel]
+        raw_message = {
+            'properties': {'delivery_info': {}},
+        }
+        self.transport._reject_inbound_message(raw_message, queue='q1')
+        channel._set_message_queue.assert_called_once_with(
+            raw_message, 'q1',
+        )
+        channel.basic_reject.assert_called_with(
+            channel.Message().delivery_tag, requeue=True,
+        )
+
+    def test__deliver_without_consumers_requeues_to_original_queue(
+            self, n='test_deliver_no_consumers'):
+        # An inbound message whose consumer vanished must be requeued onto
+        # the queue it arrived on, not fanned out via exchange routing.
+        conn = memory_client()
+        transport = conn.transport
+        channel = conn.channel()
+        channel.exchange_declare(n)
+        for queue in (n + '.a', n + '.b'):
+            channel.queue_declare(queue)
+            channel.queue_bind(queue, n, 'rk')
+        transport.channels = [channel]
+        transport._callbacks = {}
+
+        channel.basic_publish(channel.prepare_message('one'), n, 'rk')
+        raw_message = channel._get(n + '.a')
+        transport._deliver(raw_message, n + '.a')
+
+        assert channel._size(n + '.a') == 1
+        assert channel._size(n + '.b') == 1
 
     def test_on_message_ready(self):
         channel = Mock(name='channel')

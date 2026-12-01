@@ -5,6 +5,24 @@
 ================
 
 
+.. _version-5.7.1:
+
+5.7.1
+=====
+:release-date: TBA
+:release-by: TBA
+
+
+What's Changed
+~~~~~~~~~~~~~~
+- fix(virtual): requeue a recovered message onto the queue it was consumed
+  from instead of routing it through the exchange again, which delivered an
+  extra copy to every other queue bound with the same routing key. Reject
+  with requeue, ``basic_recover`` and channel-close restore now share the
+  same ownership semantics; payloads without a recorded queue keep the
+  legacy routing-based behaviour.
+
+
 .. _version-5.7.0:
 
 5.7.0
