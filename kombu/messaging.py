@@ -156,7 +156,11 @@ class Producer:
             when the `mandatory` or `immediate` arguments to
             :meth:`publish` is used. This callback needs the following
             signature: `(exception, exchange, routing_key, message)`.
-            Note that the producer needs to drain events to use this feature.
+            With the real AMQP transport the return arrives
+            asynchronously, so the producer needs to drain events to
+            use this feature; virtual transports (for example
+            ``memory://``) dispatch the callback synchronously from
+            :meth:`publish`.
     """
 
     #: Default exchange
@@ -306,8 +310,17 @@ class Producer:
             body (Any): Message body.
             routing_key (str): Message routing key.
             delivery_mode (enum): See :attr:`delivery_mode`.
-            mandatory (bool): Currently not supported.
-            immediate (bool): Currently not supported.
+            mandatory (bool): Message must be routed to at least one
+                queue.  When set and the message cannot be routed, the
+                message is returned to the producer via the
+                :attr:`on_return` callback (or the channel's
+                ``basic_return`` event handlers).  The real AMQP
+                transport delivers the return asynchronously while
+                draining events; virtual transports (memory, redis,
+                ...) perform the return synchronously during
+                :meth:`publish`.
+            immediate (bool): Currently not supported by virtual
+                transports.
             priority (int): Message priority. A number between 0 and 9.
             content_type (str): Content type. Default is auto-detect.
             content_encoding (str): Content encoding. Default is auto-detect.

@@ -24,7 +24,6 @@ Connection string is in the following format:
 
 from __future__ import annotations
 
-from collections import defaultdict
 from queue import Queue
 
 from . import base, virtual
@@ -33,7 +32,6 @@ from . import base, virtual
 class Channel(virtual.Channel):
     """In-memory Channel."""
 
-    events = defaultdict(set)
     queues = {}
     do_restore = False
     supports_fanout = True

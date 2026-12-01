@@ -16,6 +16,8 @@ from queue import Empty
 from time import monotonic, sleep
 from typing import TYPE_CHECKING
 
+from amqp import spec as amqp_spec
+from amqp.exceptions import error_for_code
 from amqp.protocol import queue_declare_ok_t
 
 from kombu.exceptions import ChannelError, ResourceError
@@ -37,6 +39,11 @@ UNDELIVERABLE_FMT = """\
 Message could not be delivered: No queues bound to exchange {exchange!r} \
 using binding key {routing_key!r}.
 """
+
+#: AMQP reply code/text used for a ``basic.return`` when a mandatory
+#: message cannot be routed to any queue (see AMQP 0-9-1, 313 NO_ROUTE).
+BASIC_RETURN_NO_ROUTE_CODE = 313
+BASIC_RETURN_NO_ROUTE_TEXT = 'NO_ROUTE'
 
 NOT_EQUIVALENT_FMT = """\
 Cannot redeclare exchange {0!r} in vhost {1!r} with \
@@ -484,6 +491,13 @@ class Channel(AbstractChannel, base.StdChannel):
         self._qos = None
         self.closed = False
 
+        # Event listeners keyed by AMQP method name (e.g.
+        # ``basic_return``).  Mirrors ``amqp.Channel.events`` so that
+        # ``Producer(on_return=...)`` works with virtual transports and
+        # returns are dispatched per channel instead of being shared
+        # between channels.
+        self.events = defaultdict(set)
+
         # instantiate exchange types
         self.exchange_types = {
             typ: cls(self) for typ, cls in self.exchange_types.items()
@@ -614,14 +628,92 @@ class Channel(AbstractChannel, base.StdChannel):
         return uuid()
 
     def basic_publish(self, message, exchange, routing_key, **kwargs):
-        """Publish message."""
+        """Publish message.
+
+        When ``mandatory`` is set and the message cannot be routed to
+        any queue -- no binding matches ``exchange``/``routing_key``, or
+        the destination queue does not exist for the anonymous (default)
+        exchange -- the message is returned to the publisher through the
+        ``basic_return`` event handlers, using the same callback
+        convention as the real AMQP transport.  Publishing without
+        ``mandatory`` keeps the historical routing (auto-created
+        destination queues and the dead-letter fallback) behaviour
+        unchanged.
+        """
         self._inplace_augment_message(message, exchange, routing_key)
+        mandatory = kwargs.get('mandatory', False)
         if exchange:
-            return self.typeof(exchange).deliver(
+            delivered = self.typeof(exchange).deliver(
                 message, exchange, routing_key, **kwargs
             )
-        # anon exchange: routing_key is the destination queue
+            if mandatory and not self._has_route(exchange, routing_key):
+                self._basic_return(message, exchange, routing_key)
+            return delivered
+        # Anonymous (default) exchange: routing_key is the destination
+        # queue.  With mandatory set the queue must already exist;
+        # virtual transports historically create it lazily in ``_put``,
+        # which would hide the unroutable publish from the publisher.
+        if mandatory and not self._has_queue(routing_key):
+            self._basic_return(message, exchange or '', routing_key)
+            return None
         return self._put(routing_key, message, **kwargs)
+
+    def _has_route(self, exchange, routing_key):
+        """Return whether at least one binding matches ``routing_key``.
+
+        This inspects the exchange binding table directly and deliberately
+        ignores the :attr:`deadletter_queue` fallback, so the mandatory
+        return decision reflects the actual routing result instead of
+        the configured dead-letter sink.
+        """
+        try:
+            matched = self.typeof(exchange).lookup(
+                self.get_table(exchange), exchange, routing_key, None,
+            )
+        except KeyError:
+            # The exchange was never declared in this broker state.
+            return False
+        return bool(matched)
+
+    def _basic_return(self, message, exchange, routing_key):
+        """Return an undeliverable mandatory message to its publisher.
+
+        Virtual transports route synchronously, so unlike the AMQP
+        protocol (where ``basic.return`` arrives asynchronously while
+        draining events) the return is dispatched immediately from
+        :meth:`basic_publish`.  Handlers registered in
+        ``self.events['basic_return']`` -- notably the
+        :class:`~kombu.Producer` ``on_return`` callback -- are invoked
+        with the AMQP-compatible signature
+        ``(exception, exchange, routing_key, message)``.
+
+        The returned message is wrapped in this channel's
+        :class:`Message` class so its body, headers, properties and
+        routing identity (``delivery_info['exchange']`` /
+        ``delivery_info['routing_key']``) are preserved and can be
+        decoded exactly like a consumed message.  The message is never
+        appended to a queue's consumer/QoS state: a return is a routing
+        result, not a delivery.
+
+        If no ``basic_return`` handler is registered the constructed
+        AMQP-style error is raised, matching
+        :meth:`amqp.channel.Channel._on_basic_return`.
+        """
+        exc = error_for_code(
+            BASIC_RETURN_NO_ROUTE_CODE,
+            BASIC_RETURN_NO_ROUTE_TEXT,
+            amqp_spec.Basic.Return,
+            ChannelError,
+        )
+        handlers = self.events.get('basic_return')
+        if not handlers:
+            raise exc
+        returned_message = self.Message(payload=message, channel=self)
+        # Copy the handlers so a callback that (un)registers a listener
+        # cannot mutate the set while it is being iterated.
+        for callback in tuple(handlers):
+            callback(exc, exchange, routing_key, returned_message)
+        return exc
 
     def _inplace_augment_message(self, message, exchange, routing_key):
         message['body'], body_encoding = self.encode_body(
@@ -807,6 +899,7 @@ class Channel(AbstractChannel, base.StdChannel):
             if self._cycle is not None:
                 self._cycle.close()
                 self._cycle = None
+            self.events.clear()
             if self.connection is not None:
                 self.connection.close_channel(self)
         self.exchange_types = None

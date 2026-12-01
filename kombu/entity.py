@@ -268,7 +268,11 @@ class Exchange(MaybeChannelBound):
             message (Union[kombu.Message, str, bytes]):
                 Message to publish.
             routing_key (str): Message routing key.
-            mandatory (bool): Currently not supported.
+            mandatory (bool): Require the message to be routed to at
+                least one queue.  Unroutable mandatory messages are
+                returned through the channel's ``basic_return`` event
+                handlers (see :class:`kombu.Producer`'s
+                ``on_return``).
             immediate (bool): Currently not supported.
         """
         if isinstance(message, str):
