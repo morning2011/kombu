@@ -549,14 +549,35 @@ class Channel(AbstractChannel, base.StdChannel):
 
     def queue_delete(self, queue, if_unused=False, if_empty=False, **kwargs):
         """Delete queue."""
+        if if_unused and self._queue_in_use(queue):
+            return
         if if_empty and self._size(queue):
             return
+        # Remove every binding of this queue, both from the exchange
+        # routing tables and from the broker state, so that no message
+        # is routed to the deleted queue anymore.
         for exchange, routing_key, args in self.state.queue_bindings(queue):
             meta = self.typeof(exchange).prepare_bind(
                 queue, exchange, routing_key, args,
             )
             self._delete(queue, exchange, *meta, **kwargs)
+            try:
+                table = self.get_table(exchange)
+            except KeyError:
+                pass
+            else:
+                table[:] = [binding for binding in table if binding != meta]
         self.state.queue_bindings_delete(queue)
+        # Cancel the consumers of the deleted queue so that it can no
+        # longer be drained, keeping consumer state consistent with
+        # the broker state.
+        for consumer_tag, consumed_queue in list(self._tag_to_queue.items()):
+            if consumed_queue == queue:
+                self.basic_cancel(consumer_tag)
+
+    def _queue_in_use(self, queue):
+        """Return True if ``queue`` has active consumers on this channel."""
+        return queue in self._tag_to_queue.values()
 
     def after_reply_message_received(self, queue):
         self.queue_delete(queue)
