@@ -199,3 +199,137 @@ class test_MemoryTransport:
 
         assert self.q3(self.c).get().payload == {'hello': 'on return'}
         assert self.q3(self.c).get() is None
+
+
+class test_MemoryExchangeTopology:
+    """Exchange-to-exchange bindings on the local (memory) transport."""
+
+    def setup_method(self):
+        self.c = Connection(transport='memory')
+        self.channel = self.c.channel()
+        self.channel.state.clear()
+        self.channel.queues.clear()
+
+    def teardown_method(self):
+        self.channel.state.clear()
+        self.channel.queues.clear()
+
+    def _declare(self, *exchanges):
+        bound = [ex(self.channel) for ex in exchanges]
+        for ex in bound:
+            ex.declare()
+        return bound
+
+    def test_message_follows_exchange_chain(self):
+        # Business organizes subscriptions by exchange, and merges several
+        # subscription entry points into the actual consuming queue.
+        topics, orders, audit = self._declare(
+            Exchange('chain_topics', 'topic'),
+            Exchange('chain_orders', 'topic'),
+            Exchange('chain_audit', 'topic'),
+        )
+        queue = Queue('chain_consumer', exchange=audit,
+                      routing_key='orders.#')
+        queue(self.channel).declare()
+
+        orders.bind_to(topics, routing_key='orders.*')
+        audit.bind_to(orders, routing_key='orders.paid')
+
+        Producer(self.channel, topics).publish(
+            {'n': 1}, routing_key='orders.paid')
+
+        message = queue(self.channel).get()
+        assert message is not None
+        assert message.payload == {'n': 1}
+        assert queue(self.channel).get() is None
+
+    def test_merging_paths_delivers_once(self):
+        root, left, right, sink = self._declare(
+            Exchange('merge_root', 'fanout'),
+            Exchange('merge_left', 'fanout'),
+            Exchange('merge_right', 'fanout'),
+            Exchange('merge_sink', 'fanout'),
+        )
+        queue = Queue('merge_consumer', exchange=sink)
+        queue(self.channel).declare()
+
+        left.bind_to(root)
+        right.bind_to(root)
+        sink.bind_to(left)
+        sink.bind_to(right)
+
+        Producer(self.channel, root).publish({'n': 1})
+        assert queue(self.channel).get().payload == {'n': 1}
+        assert queue(self.channel).get() is None
+
+    def test_cycle_delivers_once(self):
+        a, b, c = self._declare(
+            Exchange('cycle_top_a', 'fanout'),
+            Exchange('cycle_top_b', 'fanout'),
+            Exchange('cycle_top_c', 'fanout'),
+        )
+        queue = Queue('cycle_top_consumer', exchange=a)
+        queue(self.channel).declare()
+
+        b.bind_to(a)
+        c.bind_to(b)
+        a.bind_to(c)
+
+        Producer(self.channel, b).publish({'n': 1})
+        assert queue(self.channel).get().payload == {'n': 1}
+        assert queue(self.channel).get() is None
+
+    def test_unbind_stops_routing_and_is_visible(self):
+        source, dest = self._declare(
+            Exchange('unbind_source', 'direct'),
+            Exchange('unbind_dest', 'direct'),
+        )
+        queue = Queue('unbind_queue', exchange=dest, routing_key='rk')
+        queue(self.channel).declare()
+        dest.bind_to(source, routing_key='rk')
+
+        manager = self.c.get_manager()
+        try:
+            assert (('unbind_dest', 'unbind_source', 'rk') in
+                    self.channel.list_exchange_bindings())
+            assert any(b['destination'] == 'unbind_dest' and
+                       b['source'] == 'unbind_source'
+                       for b in manager.get_bindings())
+
+            dest.unbind_from(source, routing_key='rk')
+            assert (('unbind_dest', 'unbind_source', 'rk') not in
+                    self.channel.list_exchange_bindings())
+            assert not any(b['destination'] == 'unbind_dest' and
+                           b['source'] == 'unbind_source'
+                           for b in manager.get_bindings())
+        finally:
+            manager.close()
+
+        Producer(self.channel, source).publish({'n': 1}, routing_key='rk')
+        assert queue(self.channel).get() is None
+
+    def test_exchange_delete_removes_topology(self):
+        source, dest = self._declare(
+            Exchange('delete_source', 'fanout'),
+            Exchange('delete_dest', 'fanout'),
+        )
+        queue = Queue('delete_queue', exchange=dest)
+        queue(self.channel).declare()
+        dest.bind_to(source)
+
+        dest.delete()
+        assert not list(self.channel.list_exchange_bindings())
+        assert 'delete_dest' not in self.channel.state.exchanges
+
+        Producer(self.channel, source).publish({'n': 1})
+        assert queue(self.channel).get() is None
+
+    def test_queue_bindings_still_work_alongside(self):
+        direct = Exchange('still_direct', 'direct')(self.channel)
+        direct.declare()
+        queue = Queue('still_queue', exchange=direct, routing_key='rk')
+        queue(self.channel).declare()
+
+        Producer(self.channel, direct).publish({'n': 1}, routing_key='rk')
+        assert queue(self.channel).get().payload == {'n': 1}
+        assert queue(self.channel).get() is None

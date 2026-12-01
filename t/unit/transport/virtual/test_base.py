@@ -37,6 +37,56 @@ def test_BrokerState():
     assert t.exchanges == 16
 
 
+def test_BrokerState_exchange_bindings():
+    s = virtual.BrokerState()
+    s.exchange_binding_declare('dest', 'src', 'rk', {'x': 1})
+
+    assert s.has_exchange_binding('dest', 'src', 'rk')
+    assert list(s.exchange_bindings_from('src')) == [
+        ('dest', 'rk', {'x': 1}),
+    ]
+    # Declaring the same binding again keeps the original arguments.
+    s.exchange_binding_declare('dest', 'src', 'rk', {'x': 2})
+    assert list(s.exchange_bindings_from('src')) == [
+        ('dest', 'rk', {'x': 1}),
+    ]
+
+    s.exchange_binding_delete('dest', 'src', 'rk')
+    assert not s.has_exchange_binding('dest', 'src', 'rk')
+    assert not list(s.exchange_bindings_from('src'))
+    # Deleting an unknown binding is a no-op.
+    s.exchange_binding_delete('dest', 'src', 'rk')
+
+
+def test_BrokerState_exchange_bindings_delete_drops_both_ends():
+    s = virtual.BrokerState()
+    s.exchange_binding_declare('dest', 'removed', 'rk', None)
+    s.exchange_binding_declare('other', 'removed', 'rk', None)
+    s.exchange_binding_declare('dest', 'other', 'rk', None)
+
+    s.exchange_bindings_delete('removed')
+    assert list(s.exchange_bindings_from('other')) == [
+        ('dest', 'rk', None),
+    ]
+    assert s.exchange_destination_index == {
+        'dest': {virtual.exchange_binding_key_t('dest', 'other', 'rk')},
+    }
+
+    s.exchange_bindings_delete('dest')
+    assert not s.exchange_bindings
+    assert not s.exchange_source_index
+    assert not s.exchange_destination_index
+
+
+def test_BrokerState_clear():
+    s = virtual.BrokerState()
+    s.exchange_binding_declare('dest', 'src', 'rk', None)
+    s.clear()
+    assert not s.exchange_bindings
+    assert not s.exchange_source_index
+    assert not s.exchange_destination_index
+
+
 class test_QoS:
 
     def setup_method(self):
@@ -240,12 +290,19 @@ class test_Channel:
             channel._get_free_channel_id()
 
     def test_exchange_bind_interface(self):
-        with pytest.raises(NotImplementedError):
-            self.channel.exchange_bind('dest', 'src', 'key')
+        c = self.channel
+        c.exchange_declare('dest', 'direct')
+        c.exchange_declare('src', 'direct')
+        c.exchange_bind('dest', 'src', 'key')
+        assert c.state.has_exchange_binding('dest', 'src', 'key')
 
     def test_exchange_unbind_interface(self):
-        with pytest.raises(NotImplementedError):
-            self.channel.exchange_unbind('dest', 'src', 'key')
+        c = self.channel
+        c.exchange_declare('dest', 'direct')
+        c.exchange_declare('src', 'direct')
+        c.exchange_bind('dest', 'src', 'key')
+        c.exchange_unbind('dest', 'src', 'key')
+        assert not c.state.has_exchange_binding('dest', 'src', 'key')
 
     def test_queue_unbind_interface(self):
         self.channel.queue_unbind('dest', 'ex', 'key')
@@ -602,6 +659,260 @@ class test_Channel:
         c.queue_bind(queue='q', exchange='unique_name', routing_key='rk')
 
         assert ('q', 'unique_name', 'rk') in list(c.list_bindings())
+
+    def test_exchange_bind_without_prior_declaration(self):
+        # ``Exchange.bind_to`` does not declare the exchanges first, and
+        # virtual transports treat declarations leniently.
+        c = self.channel
+        c.exchange_bind('undeclared_dest', 'undeclared_src', 'key')
+        assert c.state.has_exchange_binding(
+            'undeclared_dest', 'undeclared_src', 'key')
+
+    def test_exchange_bind_is_idempotent(self):
+        c = self.channel
+        c.exchange_declare('dest_bind_idem', 'direct')
+        c.exchange_declare('src_bind_idem', 'direct')
+        c.exchange_bind('dest_bind_idem', 'src_bind_idem', 'key')
+        c.exchange_bind('dest_bind_idem', 'src_bind_idem', 'key')
+        assert list(c.list_exchange_bindings()).count(
+            ('dest_bind_idem', 'src_bind_idem', 'key')) == 1
+
+    def test_exchange_unbind_unknown_is_noop(self):
+        c = self.channel
+        assert c.exchange_unbind('missing', 'missing', 'key') is None
+
+    def test_list_exchange_bindings(self):
+        c = self.channel
+        c.exchange_declare('dest_listing', 'direct')
+        c.exchange_declare('src_listing', 'direct')
+        c.exchange_bind('dest_listing', 'src_listing', 'rk')
+        assert (('dest_listing', 'src_listing', 'rk') in
+                list(c.list_exchange_bindings()))
+
+    def test_exchange_delete_removes_exchange_bindings(self):
+        c = self.channel
+        c.exchange_declare('dest_delete', 'direct')
+        c.exchange_declare('src_delete', 'direct')
+        c.exchange_declare('other_delete', 'direct')
+        c.exchange_bind('dest_delete', 'src_delete', 'rk')
+        c.exchange_bind('other_delete', 'src_delete', 'rk')
+        c.exchange_bind('dest_delete', 'other_delete', 'rk')
+
+        # Bindings where the deleted exchange is the source are removed.
+        c.exchange_delete('src_delete')
+        assert list(c.list_exchange_bindings()) == [
+            ('dest_delete', 'other_delete', 'rk'),
+        ]
+
+        # Bindings where the deleted exchange is the destination too.
+        c.exchange_delete('dest_delete')
+        assert list(c.list_exchange_bindings()) == []
+
+    def test_exchange_delete_unknown_is_noop(self):
+        assert self.channel.exchange_delete('unknown_exchange') is None
+
+    def test_exchange_delete_deletes_all_bound_queues(self):
+        c = self.channel
+        c._delete = Mock(name='_delete')
+        c.exchange_declare('multi_q_exchange', 'direct')
+        for q in ('multi_q1', 'multi_q2', 'multi_q3'):
+            c.queue_declare(q)
+            c.queue_bind(q, 'multi_q_exchange', 'k')
+        c.exchange_bind('multi_q_exchange', 'multi_q_exchange', 'k')
+
+        c.exchange_delete('multi_q_exchange')
+
+        assert sorted(call[0][0] for call in c._delete.call_args_list) == [
+            'multi_q1', 'multi_q2', 'multi_q3']
+        assert not c.state.bindings
+        assert not list(c.list_exchange_bindings())
+        assert 'multi_q_exchange' not in c.state.exchanges
+
+    def test_lookup_follows_exchange_binding(self):
+        c = self.channel
+        c.exchange_declare('source_e', 'direct')
+        c.exchange_declare('destination_e', 'direct')
+        c.queue_declare('target_q')
+        c.queue_bind('target_q', 'destination_e', 'rk')
+        c.exchange_bind('destination_e', 'source_e', 'rk')
+
+        assert set(c._lookup('source_e', 'rk')) == {'target_q'}
+        # A non-matching routing key does not follow the binding.
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            assert set(c._lookup('source_e', 'other', default='dead')) == {
+                'dead',
+            }
+
+    def test_lookup_follows_binding_from_undeclared_source(self):
+        c = self.channel
+        c.exchange_declare('declared_dest_e', 'direct')
+        c.queue_declare('undeclared_source_q')
+        c.queue_bind('undeclared_source_q', 'declared_dest_e', 'rk')
+        # Binding to an exchange that was never declared still routes
+        # through the declared destination exchange.
+        c.exchange_bind('declared_dest_e', 'undeclared_source_e', 'rk')
+
+        assert set(c._lookup('undeclared_source_e', 'rk')) == {
+            'undeclared_source_q',
+        }
+
+    def test_lookup_skips_unknown_exchange_type(self):
+        c = self.channel
+        c.exchange_declare('known_dest_e', 'direct')
+        c.queue_declare('known_dest_q')
+        c.queue_bind('known_dest_q', 'known_dest_e', 'rk')
+        c.exchange_bind('known_dest_e', 'unknown_type_e', 'rk')
+        c.state.exchanges['unknown_type_e'] = {
+            'type': 'unsupported-type',
+            'durable': False,
+            'auto_delete': False,
+            'arguments': {},
+            'table': [],
+        }
+
+        assert set(c._lookup('unknown_type_e', 'rk')) == set()
+
+    def test_lookup_follows_topic_exchange_binding(self):
+        c = self.channel
+        c.exchange_declare('topic_source', 'topic')
+        c.exchange_declare('topic_destination', 'direct')
+        c.queue_declare('topic_q')
+        c.queue_bind('topic_q', 'topic_destination', 'stock.us')
+        c.exchange_bind('topic_destination', 'topic_source', 'stock.*')
+
+        assert set(c._lookup('topic_source', 'stock.us')) == {'topic_q'}
+        assert set(c._lookup('topic_source', 'stock.eu')) == set()
+
+    def test_lookup_follows_fanout_exchange_binding(self):
+        c = self.channel
+        c.exchange_declare('fanout_source', 'fanout')
+        c.exchange_declare('fanout_destination', 'direct')
+        c.queue_declare('fanout_q')
+        c.queue_bind('fanout_q', 'fanout_destination', 'anything')
+        c.exchange_bind('fanout_destination', 'fanout_source', 'ignored')
+
+        # The fanout binding ignores the binding key; the message keeps
+        # its routing key when handed to the destination exchange.
+        assert set(c._lookup('fanout_source', 'anything')) == {'fanout_q'}
+
+    def test_lookup_diamond_topology_delivers_once(self):
+        c = self.channel
+        for name in ('top', 'left', 'right', 'bottom'):
+            c.exchange_declare(name, 'fanout')
+        c.queue_declare('diamond_q')
+        c.queue_bind('diamond_q', 'bottom', '')
+        c.exchange_bind('left', 'top', '')
+        c.exchange_bind('right', 'top', '')
+        c.exchange_bind('bottom', 'left', '')
+        c.exchange_bind('bottom', 'right', '')
+
+        assert list(c._lookup('top', '')) == ['diamond_q']
+
+    def test_lookup_cycle_terminates(self):
+        c = self.channel
+        for name in ('cycle_a', 'cycle_b', 'cycle_c'):
+            c.exchange_declare(name, 'fanout')
+        c.queue_declare('cycle_q')
+        c.queue_bind('cycle_q', 'cycle_a', '')
+        c.exchange_bind('cycle_b', 'cycle_a', '')
+        c.exchange_bind('cycle_c', 'cycle_b', '')
+        c.exchange_bind('cycle_a', 'cycle_c', '')
+
+        assert list(c._lookup('cycle_a', '')) == ['cycle_q']
+
+    def test_lookup_self_binding_is_allowed(self):
+        c = self.channel
+        c.exchange_declare('self_exchange', 'fanout')
+        c.queue_declare('self_q')
+        c.queue_bind('self_q', 'self_exchange', '')
+        c.exchange_bind('self_exchange', 'self_exchange', '')
+
+        assert list(c._lookup('self_exchange', '')) == ['self_q']
+
+    def test_exchange_unbind_stops_routing(self):
+        c = self.channel
+        c.exchange_declare('source_unbind', 'direct')
+        c.exchange_declare('dest_unbind', 'direct')
+        c.queue_declare('unbind_q')
+        c.queue_bind('unbind_q', 'dest_unbind', 'rk')
+        c.exchange_bind('dest_unbind', 'source_unbind', 'rk')
+        assert set(c._lookup('source_unbind', 'rk')) == {'unbind_q'}
+
+        c.exchange_unbind('dest_unbind', 'source_unbind', 'rk')
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            assert set(c._lookup('source_unbind', 'rk', default='dead')) == {
+                'dead',
+            }
+
+    def test_queue_delete_removes_routing_table_entry(self):
+        conn = memory_client()
+        c = conn.channel()
+        c.queues.clear()
+        c.state.clear()
+        try:
+            c.exchange_declare('del_exchange', 'direct')
+            c.queue_declare('del_q')
+            c.queue_bind('del_q', 'del_exchange', 'rk')
+            assert c.get_table('del_exchange')
+
+            c.queue_delete('del_q')
+            assert c.get_table('del_exchange') == []
+            assert list(c.list_bindings()) == []
+
+            # Publishing must not resurrect the deleted queue.
+            c.basic_publish(c.prepare_message('hello'), 'del_exchange', 'rk')
+            assert set(c._lookup('del_exchange', 'rk')) == set()
+        finally:
+            c.state.clear()
+            c.queues.clear()
+
+    def test_publish_through_exchange_binding(self):
+        conn = memory_client()
+        c = conn.channel()
+        c.queues.clear()
+        c.state.clear()
+        try:
+            c.exchange_declare('publish_source', 'direct')
+            c.exchange_declare('publish_dest', 'direct')
+            c.queue_declare('publish_q')
+            c.queue_bind('publish_q', 'publish_dest', 'rk')
+            c.exchange_bind('publish_dest', 'publish_source', 'rk')
+
+            c.basic_publish(c.prepare_message('payload'),
+                            'publish_source', 'rk')
+            message = c.basic_get('publish_q')
+            assert message is not None
+            assert message.body == b'payload'
+            assert c.basic_get('publish_q') is None
+        finally:
+            c.state.clear()
+            c.queues.clear()
+
+    def test_management_reports_exchange_bindings(self):
+        c = self.channel
+        c.state.clear()
+        c.exchange_declare('mgmt_source', 'direct')
+        c.exchange_declare('mgmt_dest', 'direct')
+        c.queue_declare('mgmt_q')
+        c.queue_bind('mgmt_q', 'mgmt_source', 'queue_rk')
+        c.exchange_bind('mgmt_dest', 'mgmt_source', 'exchange_rk')
+
+        m = c.connection.client.get_manager()
+        try:
+            bindings = m.get_bindings()
+        finally:
+            m.close()
+
+        assert {
+            'destination': 'mgmt_q', 'source': 'mgmt_source',
+            'routing_key': 'queue_rk',
+        } in bindings
+        assert {
+            'destination': 'mgmt_dest', 'source': 'mgmt_source',
+            'routing_key': 'exchange_rk',
+        } in bindings
 
     def test_after_reply_message_received(self):
         c = self.channel

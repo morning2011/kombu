@@ -62,6 +62,10 @@ class test_Fanout(ExchangeCase):
         self.e.deliver(Mock(), 'exchange', None)
         self.e.channel._put_fanout.assert_not_called()
 
+    def test_binding_matches_any_key(self):
+        assert self.e.binding_matches('anything', 'ignored')
+        assert self.e.binding_matches('', '')
+
 
 class test_Topic(ExchangeCase):
     type = exchange.TopicExchange
@@ -91,6 +95,12 @@ class test_Topic(ExchangeCase):
         assert self.e.lookup(
             self.table, exchange, routing_key, default) == expected
         assert self.e._compiled
+
+    def test_binding_matches(self):
+        assert self.e.binding_matches('stock.us.nasdaq', 'stock.#')
+        assert self.e.binding_matches('stock.us', 'stock.*')
+        assert not self.e.binding_matches('stock.us.nasdaq', 'stock.*')
+        assert not self.e.binding_matches('bonds.us', 'stock.#')
 
     def test_deliver(self):
         self.e.channel = Mock()
@@ -145,6 +155,10 @@ class test_ExchangeType(ExchangeCase):
         assert self.e.prepare_bind('qFoo', 'eFoo', 'rFoo', {}) == (
             'rFoo', None, 'qFoo',
         )
+
+    def test_binding_matches_direct(self):
+        assert self.e.binding_matches('rFoo', 'rFoo')
+        assert not self.e.binding_matches('rFoo', 'rBar')
 
     e1 = {
         'type': 'direct',

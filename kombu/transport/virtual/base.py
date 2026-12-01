@@ -62,6 +62,16 @@ queue_binding_t = namedtuple('queue_binding_t', (
     'exchange', 'routing_key', 'arguments',
 ))
 
+#: Key format used for exchange-to-exchange bindings in BrokerState.
+exchange_binding_key_t = namedtuple('exchange_binding_key_t', (
+    'destination', 'source', 'routing_key',
+))
+
+#: BrokerState.exchange_bindings_from generates tuples in this format.
+exchange_binding_t = namedtuple('exchange_binding_t', (
+    'destination', 'routing_key', 'arguments',
+))
+
 
 class Base64:
     """Base64 codec."""
@@ -110,15 +120,52 @@ class BrokerState:
     #:     }
     queue_index = None
 
+    #: Registry of exchange-to-exchange bindings.  It has the following
+    #: structure::
+    #:
+    #:     {
+    #:         (destination, source, routing_key): arguments,
+    #:         # ...,
+    #:     }
+    exchange_bindings = None
+
+    #: Index of exchange-to-exchange bindings by their source exchange,
+    #: used to look up the destinations an exchange routes to::
+    #:
+    #:     {
+    #:         source: {
+    #:             (destination, source, routing_key),
+    #:             # ...,
+    #:         },
+    #:     }
+    exchange_source_index = None
+
+    #: Index of exchange-to-exchange bindings by their destination exchange,
+    #: used to drop them when the destination exchange is deleted::
+    #:
+    #:     {
+    #:         destination: {
+    #:             (destination, source, routing_key),
+    #:             # ...,
+    #:         },
+    #:     }
+    exchange_destination_index = None
+
     def __init__(self, exchanges=None):
         self.exchanges = {} if exchanges is None else exchanges
         self.bindings = {}
         self.queue_index = defaultdict(set)
+        self.exchange_bindings = {}
+        self.exchange_source_index = defaultdict(set)
+        self.exchange_destination_index = defaultdict(set)
 
     def clear(self):
         self.exchanges.clear()
         self.bindings.clear()
         self.queue_index.clear()
+        self.exchange_bindings.clear()
+        self.exchange_source_index.clear()
+        self.exchange_destination_index.clear()
 
     def has_binding(self, queue, exchange, routing_key):
         return (queue, exchange, routing_key) in self.bindings
@@ -149,6 +196,66 @@ class BrokerState:
         return (
             queue_binding_t(key.exchange, key.routing_key, self.bindings[key])
             for key in self.queue_index[queue]
+        )
+
+    def has_exchange_binding(self, destination, source, routing_key):
+        return (destination, source, routing_key) in self.exchange_bindings
+
+    def exchange_binding_declare(self, destination, source, routing_key,
+                                 arguments):
+        key = exchange_binding_key_t(destination, source, routing_key)
+        self.exchange_bindings.setdefault(key, arguments)
+        self.exchange_source_index[source].add(key)
+        self.exchange_destination_index[destination].add(key)
+
+    def exchange_binding_delete(self, destination, source, routing_key):
+        key = exchange_binding_key_t(destination, source, routing_key)
+        try:
+            del self.exchange_bindings[key]
+        except KeyError:
+            pass
+        else:
+            sources = self.exchange_source_index.get(source)
+            if sources is not None:
+                sources.discard(key)
+                if not sources:
+                    del self.exchange_source_index[source]
+            destinations = self.exchange_destination_index.get(destination)
+            if destinations is not None:
+                destinations.discard(key)
+                if not destinations:
+                    del self.exchange_destination_index[destination]
+
+    def exchange_bindings_delete(self, exchange):
+        """Delete every exchange binding ``exchange`` is part of.
+
+        Both bindings where ``exchange`` is the destination and bindings
+        where it is the source are removed, as an exchange cannot take
+        part in routing once it has been deleted.
+        """
+        keys = set(self.exchange_destination_index.pop(exchange, set()))
+        keys.update(self.exchange_source_index.pop(exchange, set()))
+        for key in keys:
+            self.exchange_bindings.pop(key, None)
+            # The other endpoint may still be indexed; drop it there too.
+            sources = self.exchange_source_index.get(key.source)
+            if sources is not None:
+                sources.discard(key)
+                if not sources:
+                    del self.exchange_source_index[key.source]
+            destinations = self.exchange_destination_index.get(
+                key.destination)
+            if destinations is not None:
+                destinations.discard(key)
+                if not destinations:
+                    del self.exchange_destination_index[key.destination]
+
+    def exchange_bindings_from(self, source):
+        """Return bindings where `source` is the source exchange."""
+        return (
+            exchange_binding_t(key.destination, key.routing_key,
+                               self.exchange_bindings[key])
+            for key in self.exchange_source_index.get(source, ())
         )
 
 
@@ -529,9 +636,20 @@ class Channel(AbstractChannel, base.StdChannel):
             }
 
     def exchange_delete(self, exchange, if_unused=False, nowait=False):
-        """Delete `exchange` and all its bindings."""
-        for rkey, _, queue in self.get_table(exchange):
+        """Delete `exchange` and all its bindings.
+
+        This removes the queues bound to the exchange as well as every
+        exchange-to-exchange binding the exchange takes part in, either
+        as the source or as the destination, so a deleted exchange can
+        no longer route messages through any remaining path.
+        """
+        try:
+            table = list(self.get_table(exchange))
+        except KeyError:
+            table = []
+        for rkey, _, queue in table:
             self.queue_delete(queue, if_unused=True, if_empty=True)
+        self.state.exchange_bindings_delete(exchange)
         self.state.exchanges.pop(exchange, None)
 
     def queue_declare(self, queue=None, passive=False, **kwargs):
@@ -548,7 +666,13 @@ class Channel(AbstractChannel, base.StdChannel):
         return queue_declare_ok_t(queue, self._size(queue), 0)
 
     def queue_delete(self, queue, if_unused=False, if_empty=False, **kwargs):
-        """Delete queue."""
+        """Delete queue.
+
+        Removing the queue also removes its bindings from the exchange
+        routing tables, so the deleted queue is no longer reported by
+        :meth:`list_bindings` and publishing to the exchange cannot
+        recreate it.
+        """
         if if_empty and self._size(queue):
             return
         for exchange, routing_key, args in self.state.queue_bindings(queue):
@@ -556,6 +680,18 @@ class Channel(AbstractChannel, base.StdChannel):
                 queue, exchange, routing_key, args,
             )
             self._delete(queue, exchange, *meta, **kwargs)
+            # Remove the entry from the in-memory routing table as well,
+            # so the deleted queue is no longer visible to lookups or
+            # bindings queries, and publishing cannot resurrect it.
+            # Transports persisting the table elsewhere update it in
+            # ``_delete``; they do not use this table.
+            try:
+                table = self.state.exchanges[exchange]['table']
+            except KeyError:
+                pass
+            else:
+                table[:] = [binding for binding in table
+                            if binding != meta]
         self.state.queue_bindings_delete(queue)
 
     def after_reply_message_received(self, queue):
@@ -563,11 +699,38 @@ class Channel(AbstractChannel, base.StdChannel):
 
     def exchange_bind(self, destination, source='', routing_key='',
                       nowait=False, arguments=None):
-        raise NotImplementedError('transport does not support exchange_bind')
+        """Bind exchange `destination` to exchange `source`.
+
+        Messages matching `routing_key` published to the `source`
+        exchange are routed on to the `destination` exchange, which then
+        routes them on to its own bindings.
+
+        The `source` exchange type decides whether a message matches the
+        binding: direct exchanges require an exact routing key, topic
+        exchanges use wildcard patterns, and fanout exchanges ignore the
+        routing key entirely.
+
+        Binding is idempotent; binding the same two exchanges with the
+        same routing key more than once has no additional effect.
+        """
+        source = source or 'amq.direct'
+        if self.state.has_exchange_binding(destination, source, routing_key):
+            return
+        self.state.exchange_binding_declare(
+            destination, source, routing_key, arguments,
+        )
 
     def exchange_unbind(self, destination, source='', routing_key='',
                         nowait=False, arguments=None):
-        raise NotImplementedError('transport does not support exchange_unbind')
+        """Remove a binding between two exchanges.
+
+        Unbinding an unknown binding is ignored, matching
+        :meth:`queue_unbind`.
+        """
+        source = source or 'amq.direct'
+        self.state.exchange_binding_delete(
+            destination, source, routing_key,
+        )
 
     def queue_bind(self, queue, exchange=None, routing_key='',
                    arguments=None, **kwargs):
@@ -605,6 +768,16 @@ class Channel(AbstractChannel, base.StdChannel):
         return ((queue, exchange, rkey)
                 for exchange in self.state.exchanges
                 for rkey, pattern, queue in self.get_table(exchange))
+
+    def list_exchange_bindings(self):
+        """List exchange-to-exchange bindings.
+
+        Yields
+        ------
+            Tuple[str, str, str]: of `(destination, source, routing_key)`.
+        """
+        return ((key.destination, key.source, key.routing_key)
+                for key in self.state.exchange_bindings)
 
     def queue_purge(self, queue, **kwargs):
         """Remove all ready messages from queue."""
@@ -717,6 +890,10 @@ class Channel(AbstractChannel, base.StdChannel):
     def _lookup(self, exchange, routing_key, default=None):
         """Find all queues matching `routing_key` for the given `exchange`.
 
+        Exchange-to-exchange bindings are followed as well, so a message
+        published to an exchange is delivered to the queues bound to any
+        exchange reachable from it.
+
         Returns
         -------
             list[str]: queue names -- must return `[default]`
@@ -727,13 +904,7 @@ class Channel(AbstractChannel, base.StdChannel):
         if not exchange:  # anon exchange
             return [routing_key or default]
 
-        try:
-            R = self.typeof(exchange).lookup(
-                self.get_table(exchange),
-                exchange, routing_key, default,
-            )
-        except KeyError:
-            R = []
+        R = self._lookup_queues(exchange, routing_key, default=default)
 
         if not R and default is not None:
             warnings.warn(UndeliverableWarning(UNDELIVERABLE_FMT.format(
@@ -742,6 +913,58 @@ class Channel(AbstractChannel, base.StdChannel):
             self._new_queue(default)
             R = [default]
         return R
+
+    def _lookup_queues(self, exchange, routing_key, default=None):
+        """Return the queues reachable from `exchange` for `routing_key`.
+
+        Exchange-to-exchange bindings are traversed transitively and
+        every exchange is visited at most once, so when several binding
+        paths lead to the same exchange, or the topology contains a
+        cycle, the message is not delivered more than once per queue and
+        the lookup terminates.
+
+        The `default` queue is only considered for the exchange the
+        message was published to; intermediate exchanges never fall back
+        to the dead-letter queue, otherwise a single unroutable branch
+        would deliver the message somewhere it does not belong.
+        """
+        queues = set()
+        pending = [(exchange, default)]
+        visited = set()
+        while pending:
+            current, current_default = pending.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+
+            try:
+                exchange_type = self.typeof(current)
+            except KeyError:
+                # Declared with an exchange type this transport does not
+                # know about: it cannot route any further.
+                continue
+
+            try:
+                table = self.get_table(current)
+            except KeyError:
+                # Not declared: it has no bindings of its own, but
+                # exchange-to-exchange bindings may still reach queues
+                # through other exchanges.
+                table = ()
+
+            queues.update(exchange_type.lookup(
+                table, current, routing_key, current_default,
+            ))
+
+            for destination, binding_key, args in \
+                    self.state.exchange_bindings_from(current):
+                if destination in visited:
+                    continue
+                if exchange_type.binding_matches(routing_key, binding_key):
+                    # The message keeps its original routing key when
+                    # routed on to the destination exchange (AMQP).
+                    pending.append((destination, None))
+        return queues
 
     def _restore(self, message):
         """Redeliver message to its original destination."""
@@ -899,8 +1122,22 @@ class Management(base.Management):
         self.channel = transport.client.channel()
 
     def get_bindings(self):
-        return [{'destination': q, 'source': e, 'routing_key': r}
-                for q, e, r in self.channel.list_bindings()]
+        """Return the bindings of the broker as management data.
+
+        Both queue bindings and exchange-to-exchange bindings are
+        reported, so a binding is visible for as long as it exists and
+        disappears as soon as it is unbound or either side is deleted.
+        """
+        channel = self.channel
+        bindings = [
+            {'destination': q, 'source': e, 'routing_key': r}
+            for q, e, r in channel.list_bindings()
+        ]
+        bindings.extend(
+            {'destination': d, 'source': e, 'routing_key': r}
+            for d, e, r in channel.list_exchange_bindings()
+        )
+        return bindings
 
     def close(self):
         self.channel.close()

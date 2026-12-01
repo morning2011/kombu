@@ -45,6 +45,19 @@ class ExchangeType:
         """
         return routing_key, None, queue
 
+    def binding_matches(self, routing_key, binding_key):
+        """Return true if a binding to another exchange matches.
+
+        Used by exchange-to-exchange bindings, where `binding_key` is
+        the routing key given when binding the destination exchange,
+        and `routing_key` is the routing key of the message being
+        published.
+
+        The default is the same rule as a direct exchange: the routing
+        key of the message has to be identical to the binding key.
+        """
+        return binding_key == routing_key
+
     def equivalent(self, prev, exchange, type,
                    durable, auto_delete, arguments):
         """Return true if `prev` and `exchange` is equivalent."""
@@ -109,6 +122,15 @@ class TopicExchange(ExchangeType):
     def prepare_bind(self, queue, exchange, routing_key, arguments):
         return routing_key, self.key_to_pattern(routing_key), queue
 
+    def binding_matches(self, routing_key, binding_key):
+        """Match a message routing key against an exchange binding key.
+
+        Topic exchange bindings use the same wildcard rules as queue
+        bindings.
+        """
+        return bool(self._match(self.key_to_pattern(binding_key),
+                                routing_key))
+
     def key_to_pattern(self, rkey):
         """Get the corresponding regex for any routing key."""
         return '^%s$' % (r'\.'.join(
@@ -149,6 +171,10 @@ class FanoutExchange(ExchangeType):
 
     def lookup(self, table, exchange, routing_key, default):
         return {queue for _, _, queue in table}
+
+    def binding_matches(self, routing_key, binding_key):
+        """Fanout bindings match every routing key."""
+        return True
 
     def deliver(self, message, exchange, routing_key, **kwargs):
         if self.channel.supports_fanout:

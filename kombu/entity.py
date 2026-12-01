@@ -191,6 +191,12 @@ class Exchange(MaybeChannelBound):
                 arguments=None, nowait=False, channel=None, **kwargs):
         """Bind the exchange to another exchange.
 
+        Messages matching `routing_key` published to `exchange` are
+        routed on to this exchange, and from there to whatever this
+        exchange is bound to.  Both virtual and AMQP transports support
+        this, so a topology of exchanges may be built without the
+        destination queues being bound to every exchange directly.
+
         Arguments:
         ---------
             nowait (bool): If set the server will not respond, and the call
