@@ -716,9 +716,11 @@ class QoS(virtual.QoS):
                 self.restore_by_tag(tag, client=client)
         self._delivered.clear()
 
-    def ack(self, delivery_tag):
-        self._remove_from_indices(delivery_tag).execute()
-        super().ack(delivery_tag)
+    def ack(self, delivery_tag, multiple=False):
+        tags = self._tags_up_to(delivery_tag) if multiple else [delivery_tag]
+        for tag in tags:
+            self._remove_from_indices(tag).execute()
+        super().ack(delivery_tag, multiple=multiple)
 
     def reject(self, delivery_tag, requeue=False):
         if requeue:

@@ -421,13 +421,19 @@ class test_Channel:
 
         class MockQoS(virtual.QoS):
             was_acked = False
+            ack_multiple = None
 
-            def ack(self, delivery_tag):
+            def ack(self, delivery_tag, multiple=False):
                 self.was_acked = True
+                self.ack_multiple = multiple
 
         self.channel._qos = MockQoS(self.channel)
         self.channel.basic_ack('foo')
         assert self.channel._qos.was_acked
+        assert self.channel._qos.ack_multiple is False
+
+        self.channel.basic_ack('bar', multiple=True)
+        assert self.channel._qos.ack_multiple is True
 
     def test_basic_recover__requeue(self):
 

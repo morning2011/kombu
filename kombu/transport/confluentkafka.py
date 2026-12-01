@@ -132,7 +132,20 @@ class QoS(virtual.QoS):
     def get(self, delivery_tag):
         return self._not_yet_acked[delivery_tag]
 
-    def ack(self, delivery_tag):
+    def ack(self, delivery_tag, multiple=False):
+        if multiple:
+            # The Kafka QoS keeps its own delivery map (the base
+            # ``_delivered`` OrderedDict is not populated), so apply
+            # the AMQP prefix semantics in delivery/insertion order.
+            for tag in tuple(self._not_yet_acked):
+                self.ack(tag)
+                if tag == delivery_tag:
+                    return
+            # Anchor is no longer outstanding; fall back to the
+            # single-tag path (which is a no-op for an unknown tag).
+            self.ack(delivery_tag)
+            return
+
         if delivery_tag not in self._not_yet_acked:
             return
         message = self._not_yet_acked.pop(delivery_tag)

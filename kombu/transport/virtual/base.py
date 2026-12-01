@@ -239,9 +239,44 @@ class QoS:
                 break
             delivered.pop(dirty_tag, None)
 
-    def ack(self, delivery_tag):
-        """Acknowledge message and remove from transactional state."""
-        self._quick_ack(delivery_tag)
+    def _tags_up_to(self, delivery_tag):
+        """Return the delivery tags acknowledged by a ``multiple`` ack.
+
+        AMQP ``basic.ack`` with ``multiple=True`` acknowledges every
+        outstanding delivery up to and including ``delivery_tag``.
+        Virtual transports do not use monotonically ordered numeric
+        delivery tags (they are UUIDs), so the delivery order recorded
+        by :attr:`_delivered` (an :class:`~collections.OrderedDict`) is
+        used as the ordering.
+
+        If the anchor tag is no longer tracked (for example it was
+        already flushed after an earlier acknowledgement), only the
+        anchor itself is returned.
+        """
+        tags = []
+        for tag in self._delivered:
+            tags.append(tag)
+            if tag == delivery_tag:
+                return tags
+        return [delivery_tag]
+
+    def ack(self, delivery_tag, multiple=False):
+        """Acknowledge message and remove from transactional state.
+
+        With ``multiple=True`` every delivery up to and including
+        ``delivery_tag`` (in delivery order) is marked acknowledged,
+        matching AMQP acknowledgement semantics.
+
+        Tags are only marked as dirty; :meth:`_flush` removes them from
+        :attr:`_delivered` on the consuming thread.  The dirty set is
+        also what makes the prefetch accounting in :meth:`can_consume`
+        release the slots immediately.
+        """
+        if multiple:
+            for tag in self._tags_up_to(delivery_tag):
+                self._quick_ack(tag)
+        else:
+            self._quick_ack(delivery_tag)
 
     def reject(self, delivery_tag, requeue=False):
         """Remove from transactional state and requeue message."""
@@ -676,8 +711,13 @@ class Channel(AbstractChannel, base.StdChannel):
             pass
 
     def basic_ack(self, delivery_tag, multiple=False):
-        """Acknowledge message."""
-        self.qos.ack(delivery_tag)
+        """Acknowledge message.
+
+        When ``multiple`` is true, all outstanding deliveries up to
+        and including ``delivery_tag`` are acknowledged (AMQP
+        ``basic.ack`` semantics).
+        """
+        self.qos.ack(delivery_tag, multiple=multiple)
 
     def basic_recover(self, requeue=False):
         """Recover unacked messages."""
